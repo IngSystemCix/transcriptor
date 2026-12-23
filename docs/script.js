@@ -1,13 +1,13 @@
 "use strict";
 
 const CONFIG = { owner: "IngSystemCix", repo: "transcriptor" };
-const CACHE_KEY = "transcriptor-release";
-const CACHE_TTL = 10 * 60 * 1000; // 10 minutos
+const CACHE_KEY = "transcriptor-release-v0.2.0";
+const CACHE_TTL = 60 * 1000; // 1 minuto
 
 const PLATFORMS = {
-  windows: { label: "Windows", patterns: [/\.exe$/i] },
-  macos: { label: "macOS", patterns: [/(macos|darwin).*\.zip$/i, /transcriptor.*\.zip$/i] },
-  linux: { label: "Linux", patterns: [/linux.*\.tar\.gz$/i, /transcriptor.*\.tar\.gz$/i] },
+  windows: { label: "Windows", patterns: [/^transcriptor\.exe$/i] },
+  macos: { label: "macOS", patterns: [/^transcriptor-macos-arm64\.zip$/i] },
+  linux: { label: "Linux", patterns: [/^transcriptor-linux-x86_64\.tar\.gz$/i] },
 };
 
 const REPO = `https://github.com/${CONFIG.owner}/${CONFIG.repo}`;
@@ -55,7 +55,11 @@ burger.addEventListener("click", () => {
   burger.setAttribute("aria-label", open ? "Cerrar menú" : "Abrir menú");
 });
 nav.addEventListener("click", (e) => e.target.closest("a") && closeNav());
-document.addEventListener("keydown", (e) => e.key === "Escape" && closeNav());
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || !nav.classList.contains("open")) return;
+  closeNav();
+  burger.focus();
+});
 
 /* Animación de entrada */
 const items = $$(".reveal");

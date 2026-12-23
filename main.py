@@ -30,7 +30,7 @@ from tkinter import filedialog, messagebox, ttk
 from PIL import Image, ImageDraw, ImageTk
 
 APP_TITLE = "Transcriptor de audio"
-APP_VERSION = "0.1.0"  # build.py la usa para los metadatos del .exe
+APP_VERSION = "0.2.0"  # build.py la usa para los metadatos del .exe
 APP_AUTHOR = "IngSystemCix"
 FONT = ("Segoe UI", 11)
 FONT_BOLD = ("Segoe UI", 11, "bold")
@@ -190,6 +190,13 @@ def _loader(c: _Canvas):
     c.arc((14, 14, 86, 86), 40, 340, 12)
 
 
+def _refresh(c: _Canvas):
+    c.arc((15, 15, 85, 85), 205, 335, 9)
+    c.poly([(72, 23), (89, 26), (80, 40)])
+    c.arc((15, 15, 85, 85), 25, 155, 9)
+    c.poly([(28, 77), (11, 74), (20, 60)])
+
+
 def _wave(c: _Canvas):
     for x, h in [(10, 22), (26, 52), (42, 84), (58, 44), (74, 66), (90, 26)]:
         c.rrect((x - 5, 50 - h / 2, x + 5, 50 + h / 2), 5)
@@ -204,7 +211,7 @@ def _audio_file(c: _Canvas):
 DRAWERS = {
     "folder": _folder, "play": _play, "stop": _stop, "copy": _copy, "doc": _doc,
     "subtitle": _subtitle, "check": _check, "alert": _alert, "info": _info,
-    "loader": _loader, "wave": _wave, "audio_file": _audio_file,
+    "loader": _loader, "refresh": _refresh, "wave": _wave, "audio_file": _audio_file,
 }
 
 
@@ -329,17 +336,100 @@ def decode_with_ffmpeg(path: str):
     return np.frombuffer(proc.stdout, np.int16).astype(np.float32) / 32768.0
 
 
-_MODEL_CACHE: dict[tuple[str, str], object] = {}
+_MODEL_CACHE: dict[tuple[str, str, str | None], object] = {}
 
 
-def get_model(name: str, device: str):
+def get_model(name: str, device: str, revision: str | None = None):
     """Carga perezosa + caché: importar faster_whisper es lento y el modelo pesa."""
-    key = (name, device)
+    key = (name, device, revision)
     if key not in _MODEL_CACHE:
         from faster_whisper import WhisperModel
 
-        _MODEL_CACHE[key] = WhisperModel(name, device=device, compute_type="auto")
+        _MODEL_CACHE[key] = WhisperModel(
+            name, device=device, compute_type="auto", revision=revision
+        )
     return _MODEL_CACHE[key]
+
+
+# ───────────────────── Caché de modelos (HuggingFace Hub) ────────────────────
+
+def hf_cache_dir() -> Path:
+    """Directorio de caché de HuggingFace Hub donde faster-whisper guarda modelos."""
+    hub_cache = os.environ.get("HF_HUB_CACHE")
+    if hub_cache:
+        return Path(hub_cache).expanduser()
+    hf_home = os.environ.get("HF_HOME")
+    if hf_home:
+        return Path(hf_home).expanduser() / "hub"
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    cache_base = Path(xdg_cache).expanduser() if xdg_cache else Path.home() / ".cache"
+    return cache_base / "huggingface" / "hub"
+
+
+def installed_whisper_models() -> list[dict]:
+    """Detecta modelos faster-whisper descargados en la caché local.
+
+    Devuelve una lista de diccionarios con: name, bytes, path, revision y snapshot.
+    """
+    cache = hf_cache_dir()
+    if not cache.is_dir():
+        return []
+    prefix = "models--systran--faster-whisper-"
+    found: list[dict] = []
+    for entry in cache.iterdir():
+        if not entry.name.casefold().startswith(prefix) or not entry.is_dir():
+            continue
+        snapshots_dir = entry / "snapshots"
+        if not snapshots_dir.is_dir():
+            continue
+        snapshots = [
+            snapshot for snapshot in snapshots_dir.iterdir()
+            if snapshot.is_dir()
+            and all(
+                (snapshot / filename).is_file()
+                for filename in ("model.bin", "config.json", "tokenizer.json")
+            )
+        ]
+        if not snapshots:
+            continue
+
+        ref_path = entry / "refs" / "main"
+        try:
+            revision = ref_path.read_text(encoding="utf-8").strip() if ref_path.is_file() else ""
+        except OSError:
+            revision = ""
+        snapshot = next((p for p in snapshots if p.name == revision), None)
+        if snapshot is None:
+            snapshot = max(snapshots, key=lambda p: p.stat().st_mtime)
+            revision = snapshot.name
+
+        total = 0
+        for snap in snapshots:
+            for f in snap.rglob("*"):
+                try:
+                    if f.is_file():
+                        total += f.stat().st_size
+                except OSError:
+                    continue
+        found.append({
+            "name": entry.name[len(prefix):],
+            "bytes": total,
+            "path": entry,
+            "revision": revision,
+            "snapshot": snapshot,
+        })
+    return found
+
+
+def remove_model_folder(path: Path) -> bool:
+    """Elimina el directorio de un modelo descargado y confirma el resultado."""
+    if not path.exists():
+        return True
+    try:
+        shutil.rmtree(path)
+        return not path.exists()
+    except OSError:
+        return False
 
 
 @dataclass
@@ -349,14 +439,23 @@ class Options:
     language: str | None
     device: str
     vad: bool
+    cached_model_path: str | None
+    cached_revision: str | None
 
 
 class Worker(threading.Thread):
     """Nunca toca widgets: solo publica eventos en la cola (Tk no es thread-safe)."""
 
-    def __init__(self, opts: Options, events: queue.Queue, cancel: threading.Event) -> None:
+    def __init__(
+        self,
+        opts: Options,
+        events: queue.Queue,
+        cancel: threading.Event,
+        update_choice: queue.Queue[bool],
+    ) -> None:
         super().__init__(daemon=True)
         self.opts, self.events, self.cancel = opts, events, cancel
+        self.update_choice = update_choice
 
     def run(self) -> None:
         o, put = self.opts, self.events.put
@@ -364,7 +463,40 @@ class Worker(threading.Thread):
         try:
             put(("loading", o.model))
             use_ffmpeg = not av_available()
-            model = get_model(o.model, o.device)
+            model_source = o.model
+            revision = None
+            if o.cached_model_path:
+                model_source = o.cached_model_path
+                if o.cached_revision:
+                    put(("checking_update", o.model))
+                    try:
+                        import httpx
+                        from huggingface_hub import HfApi
+                        from huggingface_hub.utils import HfHubHTTPError
+
+                        latest_revision = HfApi().model_info(
+                            f"Systran/faster-whisper-{o.model}",
+                            timeout=5,
+                            files_metadata=False,
+                        ).sha
+                    except (HfHubHTTPError, httpx.HTTPError, OSError) as exc:
+                        put(("update_check_unavailable", str(exc)))
+                    else:
+                        if latest_revision and latest_revision != o.cached_revision:
+                            put(("update_available", o.model, o.cached_revision, latest_revision))
+                            while not self.cancel.is_set():
+                                try:
+                                    should_update = self.update_choice.get(timeout=0.1)
+                                    break
+                                except queue.Empty:
+                                    continue
+                            else:
+                                put(("cancelled",))
+                                return
+                            if should_update:
+                                model_source = o.model
+                                revision = latest_revision
+            model = get_model(model_source, o.device, revision)
             if self.cancel.is_set():
                 put(("cancelled",))
                 return
@@ -392,9 +524,65 @@ class Worker(threading.Thread):
 # ─────────────────────────────── 4. Widgets propios ─────────────────────────
 
 
+class Tooltip:
+    """Tooltip contextual que aparece al pasar el ratón.
+
+    Reduce la carga cognitiva (Ley de Miller): muestra ayuda solo bajo demanda
+    en lugar de saturar la interfaz con texto permanente.
+    """
+
+    def __init__(self, widget: tk.Widget, text: str) -> None:
+        self.widget = widget
+        self.text = text
+        self._tip: tk.Toplevel | None = None
+        self._id: str | None = None
+        widget.bind("<Enter>", self._on_enter)
+        widget.bind("<Leave>", self._on_leave)
+        widget.bind("<ButtonPress>", self._on_leave)
+        widget.bind("<FocusIn>", self._on_enter)
+        widget.bind("<FocusOut>", self._on_leave)
+
+    def _on_enter(self, _e=None) -> None:
+        self._schedule()
+
+    def _on_leave(self, _e=None) -> None:
+        self._unschedule()
+        self._hide()
+
+    def _schedule(self) -> None:
+        self._unschedule()
+        self._id = self.widget.after(500, self._show)
+
+    def _unschedule(self) -> None:
+        if self._id is not None:
+            self.widget.after_cancel(self._id)
+            self._id = None
+
+    def _show(self) -> None:
+        if self._tip is not None or not self.text:
+            return
+        x = self.widget.winfo_rootx() + 20
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+        self._tip = tw = tk.Toplevel(self.widget)
+        tw.wm_overrideredirect(True)
+        tw.wm_geometry(f"+{x}+{y}")
+        tw.configure(bg=C.SURFACE_2)
+        label = tk.Label(
+            tw, text=self.text, bg=C.SURFACE_2, fg=C.TEXT,
+            font=FONT_SMALL, padx=8, pady=6, relief="solid", bd=1,
+            highlightbackground=C.BORDER, highlightthickness=1,
+            justify="left", wraplength=260,
+        )
+        label.pack()
+
+    def _hide(self) -> None:
+        if self._tip is not None:
+            self._tip.destroy()
+            self._tip = None
+
+
 class IconButton(tk.Button):
     """Botón con icono + texto, >= 44 px de alto y anillo de foco visible."""
-
     VARIANTS = {
         "primary": (C.ACCENT, "#FFFFFF", C.ACCENT_HOVER),
         "secondary": (C.SURFACE_2, C.TEXT, C.SURFACE_HOVER),
@@ -433,6 +621,14 @@ MODELS = {
     "large-v3": "El más preciso · exige mucha RAM o GPU",
     "turbo": "Casi tan preciso como large-v3, bastante más rápido",
 }
+MODEL_SIZES_MB = {
+    "tiny": 39,
+    "base": 74,
+    "small": 244,
+    "medium": 769,
+    "large-v3": 2946,
+    "turbo": 809,
+}
 LANGUAGES = {
     "Detectar automáticamente": None, "Español": "es", "English": "en",
     "Português": "pt", "Français": "fr", "Deutsch": "de", "Italiano": "it",
@@ -466,6 +662,8 @@ class App(tk.Tk):
         self.audio_path: Path | None = None
         self.segments: list[Segment] = []
         self.busy = False
+        self._duration = 0.0
+        self._update_check_warning = False
         self._inputs: list[tk.Widget] = []
 
         self._build_styles()
@@ -522,13 +720,15 @@ class App(tk.Tk):
         body.pack(fill="x", padx=16, pady=(0, 14))
         return outer, body
 
-    def _field(self, parent, label, values, var, row, col, colspan=1, padx=(0, 0)):
+    def _field(self, parent, label, values, var, row, col, colspan=1, padx=(0, 0), tooltip=None):
         box = tk.Frame(parent, bg=C.SURFACE)
         box.grid(row=row, column=col, columnspan=colspan, sticky="ew", padx=padx, pady=(0, 8))
         tk.Label(box, text=label, bg=C.SURFACE, fg=C.MUTED, font=FONT_SMALL).pack(anchor="w", pady=(0, 4))
         cb = ttk.Combobox(box, values=values, textvariable=var, state="readonly", font=FONT)
         cb.pack(fill="x")
         self._inputs.append(cb)
+        if tooltip:
+            Tooltip(cb, tooltip)
         return cb
 
     def _check(self, parent, text, var, command=None):
@@ -561,45 +761,128 @@ class App(tk.Tk):
         tk.Label(info, text="Ctrl+O Abrir   ·   Ctrl+Enter Transcribir   ·   Esc Cancelar", bg=C.BG, fg=C.MUTED, font=FONT_SMALL).pack(anchor="e")
         tk.Label(info, text=f"v{APP_VERSION}  ·  Desarrollado por {APP_AUTHOR}", bg=C.BG, fg=C.MUTED, font=FONT_SMALL).pack(anchor="e", pady=(2, 0))
 
-        # Panel izquierdo (3 grupos: regla de Miller)
+        # Panel izquierdo desplazable; acciones fijas y siempre visibles.
         left = tk.Frame(self, bg=C.BG, width=380)
-        left.grid(row=1, column=0, sticky="ns", padx=(24, 12))
-        left.pack_propagate(False)
+        left.grid(row=1, column=0, sticky="nsew", padx=(24, 12))
+        left.grid_columnconfigure(0, weight=1)
+        left.grid_rowconfigure(0, weight=1)
+        scroll_area = tk.Frame(left, bg=C.BG)
+        scroll_area.grid(row=0, column=0, sticky="nsew")
+        scroll_area.grid_columnconfigure(0, weight=1)
+        scroll_area.grid_rowconfigure(0, weight=1)
+        sidebar_canvas = tk.Canvas(
+            scroll_area, bg=C.BG, highlightthickness=0, takefocus=False,
+        )
+        sidebar_canvas.grid(row=0, column=0, sticky="nsew")
+        sidebar_scroll = ttk.Scrollbar(
+            scroll_area, orient="vertical", command=sidebar_canvas.yview,
+        )
+        sidebar_scroll.grid(row=0, column=1, sticky="ns")
+        sidebar_canvas.configure(yscrollcommand=sidebar_scroll.set)
+        left_content = tk.Frame(sidebar_canvas, bg=C.BG)
+        content_window = sidebar_canvas.create_window(
+            (0, 0), window=left_content, anchor="nw",
+        )
+        left_content.bind(
+            "<Configure>",
+            lambda _e: sidebar_canvas.configure(
+                scrollregion=sidebar_canvas.bbox("all")
+            ),
+        )
+        sidebar_canvas.bind(
+            "<Configure>",
+            lambda event: sidebar_canvas.itemconfigure(
+                content_window, width=event.width
+            ),
+        )
 
-        card, body = self._card(left, "Audio", "audio_file")
+        card, body = self._card(left_content, "Audio", "audio_file")
         card.pack(fill="x", pady=(0, 12))
         self.btn_pick = IconButton(body, "Seleccionar archivo", "folder", self.choose_file, self.icons)
         self.btn_pick.pack(fill="x")
         self.file_label = tk.Label(body, text="Ningún archivo seleccionado", bg=C.SURFACE, fg=C.MUTED, font=FONT_SMALL, anchor="w", justify="left", wraplength=320)
         self.file_label.pack(fill="x", pady=(10, 0))
 
-        card, body = self._card(left, "Reconocimiento", "wave")
+        card, body = self._card(left_content, "Reconocimiento", "wave")
         card.pack(fill="x", pady=(0, 12))
         body.columnconfigure((0, 1), weight=1, uniform="c")
         self.var_model = tk.StringVar(value="small")
         self.var_lang = tk.StringVar(value="Detectar automáticamente")
         self.var_device = tk.StringVar(value="Automático")
-        cb_model = self._field(body, "Modelo", list(MODELS), self.var_model, 0, 0, padx=(0, 6))
-        self._field(body, "Idioma", list(LANGUAGES), self.var_lang, 0, 1, padx=(6, 0))
-        self.model_hint = tk.Label(body, text=MODELS["small"], bg=C.SURFACE, fg=C.MUTED, font=FONT_SMALL, anchor="w", justify="left", wraplength=320)
+        cb_model = self._field(
+            body, "Modelo", list(MODELS), self.var_model, 0, 0, padx=(0, 6),
+            tooltip="Modelo de Whisper. 'tiny' es el más rápido y ligero; 'large-v3' el más preciso pero pesado.",
+        )
+        self._field(
+            body, "Idioma", list(LANGUAGES), self.var_lang, 0, 1, padx=(6, 0),
+            tooltip="Idioma del audio. 'Detectar automáticamente' lo infiere desde el archivo.",
+        )
+        self.model_hint = tk.Label(
+            body,
+            text=f"{MODELS['small']} · ~244 MB",
+            bg=C.SURFACE,
+            fg=C.MUTED,
+            font=FONT_SMALL,
+            anchor="w",
+            justify="left",
+            wraplength=320,
+        )
         self.model_hint.grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 8))
-        cb_model.bind("<<ComboboxSelected>>", lambda _e: self.model_hint.config(text=MODELS[self.var_model.get()]))
-        self._field(body, "Dispositivo", list(DEVICES), self.var_device, 2, 0, colspan=2)
+        cb_model.bind(
+            "<<ComboboxSelected>>",
+            lambda _e: self.model_hint.config(
+                text=f"{MODELS[self.var_model.get()]} · ~{MODEL_SIZES_MB[self.var_model.get()]} MB"
+            ),
+        )
+        self._field(
+            body, "Dispositivo", list(DEVICES), self.var_device, 2, 0, colspan=2,
+            tooltip="'Automático' usa GPU si está disponible, si no CPU. 'CUDA' requiere NVIDIA.",
+        )
 
-        card, body = self._card(left, "Opciones", "info")
+        card, body = self._card(left_content, "Opciones", "info")
         card.pack(fill="x", pady=(0, 12))
         self.var_ts = tk.BooleanVar(value=True)
-        self.var_vad = tk.BooleanVar(value=True)
+        self.var_vad = tk.BooleanVar(value=False)
         self._check(body, "Mostrar marcas de tiempo", self.var_ts, self._render)
-        self._check(body, "Filtrar silencios (VAD)", self.var_vad)
+        vad = self._check(body, "Filtrar silencios (VAD)", self.var_vad)
+        Tooltip(vad, "Puede recortar voz baja o con ruido. Manténlo desactivado si falta texto.")
+
+        card, body = self._card(left_content, "Modelos instalados", "doc")
+        card.pack(fill="x", pady=(0, 12))
+        self.btn_refresh_models = IconButton(
+            body, "Refrescar modelos", "refresh",
+            self._refresh_model_list, self.icons,
+        )
+        self.btn_refresh_models.pack(fill="x", pady=(0, 8))
+        Tooltip(self.btn_refresh_models, "Vuelve a buscar modelos en la caché local.")
+        self.model_list = tk.Listbox(
+            body, height=6, bg=C.SURFACE_2, fg=C.TEXT,
+            selectbackground=C.ACCENT, selectforeground="#FFFFFF",
+            borderwidth=0, highlightthickness=0, font=FONT_SMALL,
+            exportselection=False, activestyle="none", takefocus=True,
+        )
+        self.model_list.pack(fill="x", pady=(0, 6))
+        self.model_empty = tk.Label(
+            body, text="No hay modelos descargados aún. Se descargan al transcribir.",
+            bg=C.SURFACE, fg=C.MUTED, font=FONT_SMALL, anchor="w", justify="left",
+        )
+        self.model_empty.pack(fill="x", pady=(0, 6))
+        self.btn_rm_model = IconButton(
+            body, "Eliminar seleccionado", "alert",
+            self.remove_selected_model, self.icons, variant="secondary",
+        )
+        self.btn_rm_model.pack(fill="x")
+        Tooltip(self.btn_rm_model, "Borra el modelo seleccionado del disco para liberar espacio.")
+        self.model_list.bind("<<ListboxSelect>>", lambda _e: self._refresh_model_delete())
+        self.refresh_models_list()
 
         actions = tk.Frame(left, bg=C.BG)
-        actions.pack(fill="x", side="bottom")
-        actions.columnconfigure(0, weight=1)
+        actions.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        actions.columnconfigure((0, 1), weight=1, uniform="actions")
         self.btn_start = IconButton(actions, "Transcribir", "play", self.start, self.icons, "primary")
-        self.btn_start.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        self.btn_start.grid(row=0, column=0, sticky="ew", padx=(0, 4))
         self.btn_cancel = IconButton(actions, "Cancelar", "stop", self.request_cancel, self.icons)
-        self.btn_cancel.grid(row=0, column=1)
+        self.btn_cancel.grid(row=0, column=1, sticky="ew", padx=(4, 0))
 
         # Panel derecho: resultado
         right = tk.Frame(self, bg=C.BG)
@@ -678,6 +961,8 @@ class App(tk.Tk):
         self.btn_pick.set_enabled(not self.busy)
         self.btn_start.set_enabled(not self.busy and self.audio_path is not None)
         self.btn_cancel.set_enabled(self.busy and not self.cancel.is_set())
+        self.btn_refresh_models.set_enabled(not self.busy)
+        self._refresh_model_delete()
         for b in (self.btn_copy, self.btn_txt, self.btn_srt):
             b.set_enabled(has_result)
         for w in self._inputs:
@@ -712,22 +997,41 @@ class App(tk.Tk):
     def start(self) -> None:
         if self.busy or self.audio_path is None:
             return
+        model_name = self.var_model.get()
+        cached_model = next(
+            (m for m in installed_whisper_models() if m["name"] == model_name),
+            None,
+        )
+        if cached_model is None:
+            size_mb = MODEL_SIZES_MB.get(model_name, 0)
+            msg = (
+                f"Se va a descargar el modelo de voz «{model_name}» ({size_mb} MB).\n"
+                "Solo se descarga una vez y se guarda en tu equipo.\n\n"
+                "¿Continuar?"
+            )
+            if not messagebox.askyesno("Descargar modelo de voz", msg, icon="question"):
+                return
         opts = Options(
             path=str(self.audio_path), model=self.var_model.get(),
             language=LANGUAGES[self.var_lang.get()], device=DEVICES[self.var_device.get()],
             vad=self.var_vad.get(),
+            cached_model_path=str(cached_model["snapshot"]) if cached_model else None,
+            cached_revision=cached_model["revision"] if cached_model else None,
         )
         self.segments.clear()
         self._clear_text()
         self.meta.set("")
         self.cancel.clear()
+        self.update_choice: queue.Queue[bool] = queue.Queue()
+        self._update_check_warning = False
         self.busy = True
+        self._duration = 0.0
         self.progress.configure(mode="indeterminate")
         self.progress.start(12)
         self._show_empty("Procesando audio…", "Los resultados aparecerán aquí a medida que se transcriban.")
         self._refresh()
         self.set_status("busy", "Preparando…")
-        Worker(opts, self.events, self.cancel).start()
+        Worker(opts, self.events, self.cancel, self.update_choice).start()
 
     def request_cancel(self) -> None:
         if not self.busy or self.cancel.is_set():
@@ -756,6 +1060,57 @@ class App(tk.Tk):
         content = to_srt(self.segments) if kind == "srt" else to_txt(self.segments, self.var_ts.get())
         Path(path).write_text(content, encoding="utf-8")
         self.set_status("ok", f"Guardado: {Path(path).name}")
+
+    # ── gestión de modelos descargados ──
+    def refresh_models_list(self) -> int:
+        self.model_list.delete(0, "end")
+        models = installed_whisper_models()
+        for m in models:
+            mb = m["bytes"] / 1_048_576
+            self.model_list.insert("end", f"{m['name']}  ({mb:.1f} MB)")
+        # WCAG: feedback claro cuando no hay nada que mostrar
+        if models:
+            self.model_list.pack(fill="x", pady=(0, 6))
+            self.model_empty.pack_forget()
+        else:
+            self.model_list.pack_forget()
+            self.model_empty.pack(fill="x", pady=(0, 6))
+        self._refresh_model_delete()
+        return len(models)
+
+    def _refresh_model_list(self) -> None:
+        count = self.refresh_models_list()
+        self.set_status("ok", f"Lista actualizada: {count} modelos descargados")
+
+    def _refresh_model_delete(self) -> None:
+        enabled = bool(self.model_list.curselection()) and not self.busy
+        if hasattr(self, "btn_rm_model"):
+            self.btn_rm_model.set_enabled(enabled)
+
+    def remove_selected_model(self) -> None:
+        sel = self.model_list.curselection()
+        if not sel:
+            return
+        idx = sel[0]
+        models = installed_whisper_models()
+        if idx >= len(models):
+            return
+        m = models[idx]
+        if not messagebox.askyesno(
+            "Eliminar modelo",
+            f"¿Eliminar el modelo «{m['name']}»?\nEsto borrará los archivos descargados.",
+            icon="warning",
+        ):
+            return
+        if remove_model_folder(m["path"]):
+            self.refresh_models_list()
+            self.set_status("ok", f"Modelo «{m['name']}» eliminado")
+        else:
+            self.set_status("error", f"No se pudo eliminar el modelo «{m['name']}»")
+            messagebox.showerror(
+                "No se pudo eliminar",
+                f"No fue posible borrar «{m['name']}».\nCierra otras aplicaciones y vuelve a intentarlo.",
+            )
 
     # ── texto ──
     def _clear_text(self) -> None:
@@ -797,6 +1152,26 @@ class App(tk.Tk):
         kind = ev[0]
         if kind == "loading":
             self.set_status("busy", f"Cargando modelo «{ev[1]}» (la primera vez se descarga)…")
+        elif kind == "checking_update":
+            self.set_status("busy", f"Comprobando actualizaciones de «{ev[1]}»…")
+        elif kind == "update_available":
+            _, model_name, local_revision, latest_revision = ev
+            should_update = messagebox.askyesno(
+                "Actualización del modelo disponible",
+                f"Hay una versión nueva de «{model_name}».\n"
+                f"Instalada: {local_revision[:10]}\n"
+                f"Disponible: {latest_revision[:10]}\n\n"
+                "¿Quieres actualizar ahora?\n"
+                "Si eliges No, se usará la versión ya descargada.",
+                icon="question",
+            )
+            self.update_choice.put(should_update)
+        elif kind == "update_check_unavailable":
+            self._update_check_warning = True
+            self.set_status(
+                "idle",
+                "No se pudo comprobar si hay una versión nueva; se usará el modelo local.",
+            )
         elif kind == "decoding":
             self.set_status("busy", "Decodificando audio con ffmpeg…")
         elif kind == "info":
@@ -812,15 +1187,22 @@ class App(tk.Tk):
                 self.empty.place_forget()
             self.segments.append(seg)
             self._append(seg)
-            self.progress.configure(value=min(100, seg.end / self._duration * 100))
+            self.progress.configure(value=min(100, seg.end / self._duration * 100) if self._duration else 0)
         elif kind == "done":
             self._finish()
             self.progress.configure(value=100)
+            self.refresh_models_list()
             if self.segments:
-                self.set_status("ok", f"Completado en {ev[1]:.1f} s · {len(self.segments)} segmentos")
+                message = f"Completado en {ev[1]:.1f} s · {len(self.segments)} segmentos"
+                if self._update_check_warning:
+                    message += " · actualización no comprobada; modelo local usado"
+                self.set_status("ok", message)
             else:
                 self._show_empty("Sin voz detectada", "Prueba desactivar el filtro de silencios o usa otro archivo.")
-                self.set_status("idle", "No se detectó voz en el audio")
+                message = "No se detectó voz en el audio"
+                if self._update_check_warning:
+                    message += " · se usó el modelo local sin comprobar actualizaciones"
+                self.set_status("idle", message)
         elif kind == "cancelled":
             self._finish()
             self.progress.configure(value=0)

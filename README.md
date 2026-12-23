@@ -11,6 +11,9 @@ Aplicación de escritorio para transcribir audio y video en texto de forma local
 - Incluye filtro de silencios (VAD) y selección de dispositivo (`auto`, `cpu`, `cuda`).
 - Exporta a TXT y SRT y permite copiar el texto al portapapeles.
 - Tiene una interfaz oscura, accesible y pensada para uso local.
+- Muestra el tamaño aproximado de los modelos y permite gestionar los descargados.
+- Reutiliza el modelo descargado; si hay una revisión más nueva, pregunta antes de actualizar.
+- Desactiva VAD por defecto para evitar recortar voz baja o con mucho ruido.
 
 ## Formatos admitidos
 
@@ -87,6 +90,10 @@ uv run build.py
 ```
 
 Genera un ejecutable en `dist/Transcriptor.exe`.
+
+## Publicar una versión
+
+La versión actual es `0.2.0`. Al publicar un tag `vX.Y.Z` que coincida con `project.version`, GitHub Actions compila Windows, macOS y Linux, adjunta los tres artefactos a la Release y despliega `docs/` en GitHub Pages. Para el deploy por Actions, configura GitHub Pages con origen **GitHub Actions**.
 
 ### Variantes de compilación
 
